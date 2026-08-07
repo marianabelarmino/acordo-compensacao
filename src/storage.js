@@ -1,5 +1,8 @@
 import { supabase } from "./supabaseClient";
 
+// Mesma "forma" da API usada no protótipo original dentro do Claude (window.storage),
+// só que gravando de verdade numa tabela do Supabase — assim os dados persistem
+// para qualquer pessoa que abrir o site, de qualquer navegador.
 export const storage = {
   async get(key) {
     const { data, error } = await supabase

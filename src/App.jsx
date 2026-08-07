@@ -21,7 +21,7 @@ const DIAS = [
 
 const STATUS = {
   rascunho: { label: "Rascunho", color: "text-stone-500", bg: "bg-stone-100", icon: Circle },
-  em_revisao: { label: "Em revisão (RH)", color: "text-sky-700", bg: "bg-sky-100", icon: AlertCircle },
+  em_revisao: { label: "Em revisão (DP)", color: "text-sky-700", bg: "bg-sky-100", icon: AlertCircle },
   aguardando: { label: "Aguardando assinatura", color: "text-amber-700", bg: "bg-amber-100", icon: AlertCircle },
   assinado: { label: "Assinado", color: "text-emerald-700", bg: "bg-emerald-100", icon: CheckCircle2 },
 };
@@ -30,6 +30,16 @@ const statusLabel = (v) => STATUS[v]?.label || v;
 const TIPOS_GESTOR = {
   pedagogico: { label: "Pedagógico", color: "text-violet-700", bg: "bg-violet-100" },
   administrativo: { label: "Administrativo", color: "text-cyan-700", bg: "bg-cyan-100" },
+};
+
+// Segmentos usados só dentro do calendário Pedagógico, para marcar quais eventos
+// valem para qual etapa de ensino. Evento sem segmento marcado = vale para todos.
+const SEGMENTOS = {
+  infantil: "Educação Infantil",
+  f1: "Ens. Fundamental 1",
+  f2: "Ens. Fundamental 2",
+  f3: "Ens. Fundamental 3",
+  medio: "Ensino Médio",
 };
 
 const CHECKLIST_PADRAO = [
@@ -294,6 +304,15 @@ function normalizeTipoTexto(v) {
   if (t.includes("administrat")) return "administrativo";
   return null;
 }
+function normalizeSegmentoTexto(v) {
+  const t = normStr(v);
+  if (!t) return "";
+  if (t.includes("infantil")) return "infantil";
+  if (t.includes("medio")) return "medio";
+  const m = t.match(/fundamental\s*([123])/);
+  if (m) return "f" + m[1];
+  return "";
+}
 
 // Lê um arquivo .xlsx de cadastro (uma linha por dia da semana por colaborador) e retorna
 // um array de colaboradores agrupados, prontos para revisão antes de importar.
@@ -310,6 +329,7 @@ async function parsePlanilhaColaboradores(file, gestores) {
   const colCargo = acharColuna(headers, (h) => h.includes("cargo"));
   const colGestor = acharColuna(headers, (h) => h.includes("gestor") || h.includes("orientador"));
   const colCalendario = acharColuna(headers, (h) => h.includes("calendario"));
+  const colSegmento = acharColuna(headers, (h) => h.includes("segmento"));
   const colDia = acharColuna(headers, (h) => h.includes("dia"));
   const colEntrada = acharColuna(headers, (h) => h.includes("entrada") && !h.includes("retorno"));
   const colSaidaAlmoco = acharColuna(headers, (h) => h.includes("saida") && h.includes("almoco"));
@@ -331,6 +351,7 @@ async function parsePlanilhaColaboradores(file, gestores) {
       const gestorTexto = String(linha[colGestor] ?? "").trim();
       const gestorMatch = gestores.find((g) => normStr(g.nome) === normStr(gestorTexto));
       const tipoTexto = colCalendario ? String(linha[colCalendario] ?? "").trim() : "";
+      const segmentoTexto = colSegmento ? String(linha[colSegmento] ?? "").trim() : "";
       grupos.set(re, {
         re,
         nome: String(linha[colNome] ?? "").trim(),
@@ -339,6 +360,8 @@ async function parsePlanilhaColaboradores(file, gestores) {
         gestorId: gestorMatch ? gestorMatch.id : null,
         tipoTexto,
         tipoPlanilha: normalizeTipoTexto(tipoTexto),
+        segmentoTexto,
+        segmento: normalizeSegmentoTexto(segmentoTexto),
         horarioAtual: emptySchedule(),
         diasPreenchidos: [],
       });
@@ -355,6 +378,58 @@ async function parsePlanilhaColaboradores(file, gestores) {
   }
 
   return { grupos: Array.from(grupos.values()), erro: null };
+}
+
+// Lê um arquivo .xlsx com linhas de calendário: Data, Descrição, Tipo (Evento/Ponte/Recesso)
+// e, opcionalmente, Segmento (só usado se Tipo = Evento, em calendários Pedagógicos).
+async function parsePlanilhaCalendario(file) {
+  const buf = await file.arrayBuffer();
+  const wb = XLSX.read(buf, { type: "array" });
+  const ws = wb.Sheets[wb.SheetNames[0]];
+  const linhas = XLSX.utils.sheet_to_json(ws, { defval: "", raw: true });
+  if (linhas.length === 0) return { linhas: [], erro: "A planilha está vazia." };
+
+  const headers = Object.keys(linhas[0]);
+  const colData = acharColuna(headers, (h) => h.includes("data"));
+  const colDescricao = acharColuna(headers, (h) => h.includes("descri") || h.includes("atividade") || h.includes("evento"));
+  const colTipo = acharColuna(headers, (h) => h === "tipo");
+  const colSegmento = acharColuna(headers, (h) => h.includes("segmento"));
+
+  if (!colData || !colDescricao || !colTipo) {
+    return { linhas: [], erro: "Não encontrei as colunas Data, Descrição e Tipo na planilha. Confira se o cabeçalho está na primeira linha." };
+  }
+
+  const normalizeTipoLinha = (v) => {
+    const t = normStr(v);
+    if (t.includes("ponte")) return "pontes";
+    if (t.includes("recesso")) return "recesso";
+    return "eventos";
+  };
+
+  const resultado = [];
+  for (const linha of linhas) {
+    const descricao = String(linha[colDescricao] ?? "").trim();
+    if (!descricao) continue;
+    const dataCell = linha[colData];
+    let iso = "";
+    if (typeof dataCell === "number") {
+      const dt = XLSX.SSF.parse_date_code(dataCell);
+      if (dt) iso = `${dt.y}-${String(dt.m).padStart(2, "0")}-${String(dt.d).padStart(2, "0")}`;
+    } else {
+      iso = brParaIso(String(dataCell)) || "";
+    }
+    const tipoLista = normalizeTipoLinha(linha[colTipo]);
+    const segmentoTexto = colSegmento ? String(linha[colSegmento] ?? "").trim() : "";
+    resultado.push({
+      id: `${tipoLista[0]}${Date.now()}_${resultado.length}`,
+      data: iso,
+      label: descricao,
+      lista: tipoLista,
+      segmentoTexto,
+      segmento: normalizeSegmentoTexto(segmentoTexto),
+    });
+  }
+  return { linhas: resultado, erro: null };
 }
 
 // ---------------------------------------------------------------------------
@@ -416,7 +491,10 @@ function diffColaborador(antigo, novo) {
 function useCalculo(colaborador, ciclo) {
   return useMemo(() => {
     if (!colaborador) return null;
-    const eventosTotalMin = ciclo.eventos.reduce((acc, ev) => {
+    const eventosAplicaveis = ciclo.eventos.filter(
+      (ev) => ciclo.tipo !== "pedagogico" || !ev.segmentos || ev.segmentos.length === 0 || ev.segmentos.includes(colaborador.segmento)
+    );
+    const eventosTotalMin = eventosAplicaveis.reduce((acc, ev) => {
       const h = colaborador.eventHours?.[ev.id];
       return acc + toMinutes(h);
     }, 0);
@@ -457,7 +535,7 @@ function useCalculo(colaborador, ciclo) {
     const saldoMin = compensadoMin - aCompensarMin;
 
     return {
-      eventosTotalMin, acrescimoMin, compensadoMin,
+      eventosTotalMin, acrescimoMin, compensadoMin, eventosAplicaveis,
       pontesRows, pontesTotalMin,
       recessoRows, recessoTotalMin,
       aCompensarMin, saldoMin, usaAnoAnteriorNoRecesso,
@@ -492,6 +570,61 @@ function TimeInput({ value, onChange, disabled }) {
   );
 }
 
+// ---------------------------------------------------------------------------
+// Campo de data em texto, formato dd/mm/aaaa (com máscara automática), mais
+// rápido de digitar do que o seletor nativo do navegador. Guarda por baixo no
+// formato ISO (aaaa-mm-dd), igual o resto do sistema já usa.
+// ---------------------------------------------------------------------------
+function isoParaBr(iso) {
+  if (!iso) return "";
+  const [y, m, d] = iso.split("-");
+  if (!y || !m || !d) return "";
+  return `${d}/${m}/${y}`;
+}
+function brParaIso(txt) {
+  const m = String(txt || "").trim().match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+  if (!m) return null;
+  const [, d, mo, y] = m;
+  const dd = d.padStart(2, "0"), mm = mo.padStart(2, "0");
+  if (+dd < 1 || +dd > 31 || +mm < 1 || +mm > 12) return null;
+  return `${y}-${mm}-${dd}`;
+}
+function maskDataDigitada(v) {
+  const digitos = v.replace(/\D/g, "").slice(0, 8);
+  if (digitos.length > 4) return `${digitos.slice(0, 2)}/${digitos.slice(2, 4)}/${digitos.slice(4)}`;
+  if (digitos.length > 2) return `${digitos.slice(0, 2)}/${digitos.slice(2)}`;
+  return digitos;
+}
+function DateTextInput({ value, onChange, disabled, className }) {
+  const [texto, setTexto] = useState(isoParaBr(value));
+  const [invalido, setInvalido] = useState(false);
+  useEffect(() => { setTexto(isoParaBr(value)); setInvalido(false); }, [value]);
+
+  const confirmar = (txt) => {
+    if (txt.trim() === "") { setInvalido(false); return; }
+    const iso = brParaIso(txt);
+    if (iso) { onChange(iso); setInvalido(false); }
+    else setInvalido(true);
+  };
+
+  return (
+    <input
+      type="text"
+      inputMode="numeric"
+      placeholder="dd/mm/aaaa"
+      value={texto}
+      disabled={disabled}
+      onChange={(e) => setTexto(maskDataDigitada(e.target.value))}
+      onBlur={(e) => confirmar(e.target.value)}
+      onKeyDown={(e) => e.key === "Enter" && confirmar(e.currentTarget.value)}
+      className={
+        className ||
+        `w-28 rounded-md border px-2 py-1 text-xs font-mono disabled:bg-stone-50 ${invalido ? "border-rose-400" : "border-stone-300"}`
+      }
+    />
+  );
+}
+
 function SectionCard({ title, icon: Icon, children, right }) {
   return (
     <div className="rounded-xl border border-stone-200 bg-white shadow-sm">
@@ -514,7 +647,7 @@ function SectionCard({ title, icon: Icon, children, right }) {
 function gerarHtmlAcordo(colaborador, ciclo, calc, diretores) {
   const { geral, especifico } = diretoresResponsaveis(ciclo.tipo, diretores || []);
   const esc = (s) => String(s ?? "").replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
-  const linhaEventos = ciclo.eventos.map((ev) => {
+  const linhaEventos = calc.eventosAplicaveis.map((ev) => {
     const min = toMinutes(colaborador.eventHours?.[ev.id]);
     return `<tr><td>${esc(ev.data ? fmtDate(ev.data) : ev.mes)}</td><td>${esc(ev.label)}</td><td class="r">${minutesToHHMM(min)}</td><td class="r">${minutesToHHMM(min * 0.5)}</td></tr>`;
   }).join("");
@@ -552,7 +685,7 @@ function gerarHtmlAcordo(colaborador, ciclo, calc, diretores) {
 <body>
   <div class="controles"><button onclick="window.print()">Imprimir / Salvar como PDF</button></div>
   <h1>Acordo de Compensação de Horas</h1>
-  <p class="sub">${esc(colaborador.nome)} · R.E. ${esc(colaborador.re)} · ${esc(colaborador.cargo || "Cargo não informado")} · Orientador(a)/Gestor(a): ${esc(colaborador.orientadora)} · Ciclo ${ciclo.ano} · ${esc(ciclo.nome)}</p>
+  <p class="sub">${esc(colaborador.nome)} · R.E. ${esc(colaborador.re)} · ${esc(colaborador.cargo || "Cargo não informado")} · Orientador(a)/Gestor(a): ${esc(colaborador.orientadora)}${ciclo.tipo === "pedagogico" && colaborador.segmento ? " · " + esc(SEGMENTOS[colaborador.segmento] || colaborador.segmento) : ""} · Ciclo ${ciclo.ano} · ${esc(ciclo.nome)}</p>
 
   <h2>Período de compensação (eventos)</h2>
   <table><thead><tr><th>Data</th><th>Atividade</th><th class="r">Hs trabalhadas</th><th class="r">+50%</th></tr></thead>
@@ -587,10 +720,11 @@ function gerarHtmlAcordo(colaborador, ciclo, calc, diretores) {
 // ---------------------------------------------------------------------------
 // Tela: detalhe do colaborador (preenchido pelo gestor)
 // ---------------------------------------------------------------------------
-function ColaboradorDetalhe({ colaborador, ciclo, onUpdate, onVoltar, onMudarStatus, readOnly, historico, podeAgirRH, diretores, session }) {
+function ColaboradorDetalhe({ colaborador, ciclo, onUpdate, onVoltar, onMudarStatus, readOnly, historico, podeAgirRH, diretores, session, onExcluir }) {
   const calc = useCalculo(colaborador, ciclo);
   if (!colaborador || !calc) return null;
   const travado = readOnly || colaborador.status === "assinado" || ciclo.statusCiclo === "encerrado";
+  const podeExcluir = podeAgirRH || (session?.tipo === "gestor" && session.id === colaborador.gestorId && colaborador.status === "rascunho");
 
   const setHorario = (tipo, diaKey, campo, valor) => {
     onUpdate({
@@ -646,6 +780,18 @@ function ColaboradorDetalhe({ colaborador, ciclo, onUpdate, onVoltar, onMudarSta
             <FileCheck size={15} /> Gerar acordo para impressão
           </button>
           <StatusPill status={colaborador.status} />
+          {podeExcluir && (
+            <button
+              onClick={() => {
+                if (window.confirm(`Excluir o cadastro de ${colaborador.nome}? Essa ação não pode ser desfeita.`)) {
+                  onExcluir(colaborador.id, colaborador.nome);
+                }
+              }}
+              className="flex items-center gap-1.5 rounded-lg border border-rose-200 bg-white px-3 py-1.5 text-sm font-medium text-rose-600 hover:bg-rose-50"
+            >
+              <X size={15} /> Excluir
+            </button>
+          )}
         </div>
       </div>
 
@@ -655,6 +801,7 @@ function ColaboradorDetalhe({ colaborador, ciclo, onUpdate, onVoltar, onMudarSta
             <h2 className="font-serif text-xl font-semibold text-stone-800">{colaborador.nome}</h2>
             <p className="text-sm text-stone-500">
               R.E. {colaborador.re} · {colaborador.cargo || "Cargo não informado"} · Orientador(a)/Gestor(a): {colaborador.orientadora}
+              {ciclo.tipo === "pedagogico" && colaborador.segmento && <> · {SEGMENTOS[colaborador.segmento] || colaborador.segmento}</>}
             </p>
           </div>
           <div className="text-right">
@@ -666,7 +813,13 @@ function ColaboradorDetalhe({ colaborador, ciclo, onUpdate, onVoltar, onMudarSta
         </div>
       </div>
 
-      <SectionCard title="Horas trabalhadas em eventos do calendário" icon={Calendar}>
+      <SectionCard
+        title="Horas trabalhadas em eventos do calendário"
+        icon={Calendar}
+        right={ciclo.tipo === "pedagogico" && colaborador.segmento && (
+          <span className="text-xs text-stone-400">Mostrando só eventos de {SEGMENTOS[colaborador.segmento] || colaborador.segmento} (+ eventos gerais)</span>
+        )}
+      >
         <table className="w-full text-sm">
           <thead>
             <tr className="text-left text-xs uppercase tracking-wide text-stone-400">
@@ -677,7 +830,7 @@ function ColaboradorDetalhe({ colaborador, ciclo, onUpdate, onVoltar, onMudarSta
             </tr>
           </thead>
           <tbody className="divide-y divide-stone-100">
-            {ciclo.eventos.map((ev) => {
+            {calc.eventosAplicaveis.map((ev) => {
               const min = toMinutes(colaborador.eventHours?.[ev.id]);
               return (
                 <tr key={ev.id}>
@@ -871,7 +1024,7 @@ function ColaboradorDetalhe({ colaborador, ciclo, onUpdate, onVoltar, onMudarSta
       {colaborador.status === "rascunho" && colaborador.motivoDevolucao && (
         <div className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800">
           <AlertCircle size={16} className="mt-0.5 flex-shrink-0" />
-          <div><span className="font-medium">Devolvido pelo RH:</span> {colaborador.motivoDevolucao}</div>
+          <div><span className="font-medium">Devolvido pelo DP:</span> {colaborador.motivoDevolucao}</div>
         </div>
       )}
 
@@ -879,7 +1032,7 @@ function ColaboradorDetalhe({ colaborador, ciclo, onUpdate, onVoltar, onMudarSta
         <div className="flex items-center justify-between rounded-xl border border-blue-100 bg-blue-50 p-4">
           <div className="flex items-center gap-2 text-sm text-blue-900">
             <Send size={16} />
-            Quando terminar de preencher, envie para revisão do RH.
+            Quando terminar de preencher, envie para revisão do DP.
           </div>
           <button
             onClick={() => onMudarStatus("em_revisao")}
@@ -1026,7 +1179,7 @@ function RevisaoRH({ podeAgir, onAprovar, onDevolver }) {
         <p className="text-sm font-medium">
           {podeAgir
             ? "Revise os dados abaixo. Aprovando, o acordo segue para assinatura; devolvendo, volta para o gestor corrigir."
-            : "Este acordo está em revisão pelo RH antes de seguir para assinatura."}
+            : "Este acordo está em revisão pelo DP antes de seguir para assinatura."}
         </p>
       </div>
       {podeAgir && (
@@ -1094,12 +1247,10 @@ function EventosEditor({ eventos, onUpdate, encerrado }) {
           {eventos.map((e) => (
             <tr key={e.id}>
               <td className="py-1.5 pr-3">
-                <input
-                  type="date"
+                <DateTextInput
                   value={e.data || ""}
                   disabled={encerrado}
-                  onChange={(ev) => updateRow(e.id, "data", ev.target.value)}
-                  className="rounded-md border border-stone-300 px-2 py-1 text-xs disabled:bg-stone-50"
+                  onChange={(iso) => updateRow(e.id, "data", iso)}
                 />
               </td>
               <td className="py-1.5 pr-3">
@@ -1212,17 +1363,22 @@ function NovoColaboradorForm({ gestores, onCriar, onCancelar }) {
   const [cargo, setCargo] = useState("");
   const [gestorId, setGestorId] = useState(gestores[0]?.id || "");
   const [orientador, setOrientador] = useState(gestores[0]?.nome || "");
+  const [segmento, setSegmento] = useState("");
   const [erro, setErro] = useState("");
+
+  const gestorSelecionado = gestores.find((g) => g.id === gestorId);
+  const ehPedagogico = gestorSelecionado?.tipo === "pedagogico";
 
   const escolherGestor = (id) => {
     setGestorId(id);
     const g = gestores.find((x) => x.id === id);
     setOrientador(g?.nome || "");
+    if (g?.tipo !== "pedagogico") setSegmento("");
   };
 
   const criar = () => {
     if (!nome.trim() || !re.trim() || !gestorId) { setErro("Preencha nome, R.E. e o gestor vinculado."); return; }
-    onCriar({ nome: nome.trim(), re: re.trim(), cargo: cargo.trim(), gestorId, orientadora: orientador.trim() });
+    onCriar({ nome: nome.trim(), re: re.trim(), cargo: cargo.trim(), gestorId, orientadora: orientador.trim(), segmento });
   };
 
   return (
@@ -1249,6 +1405,15 @@ function NovoColaboradorForm({ gestores, onCriar, onCancelar }) {
             {gestores.map((g) => <option key={g.id} value={g.id}>{g.nome} — {TIPOS_GESTOR[g.tipo]?.label}</option>)}
           </select>
         </div>
+        {ehPedagogico && (
+          <div>
+            <label className="mb-1 block text-xs font-medium text-stone-500">Segmento</label>
+            <select value={segmento} onChange={(e) => setSegmento(e.target.value)} className="w-full rounded-lg border border-stone-300 px-3 py-2 text-sm">
+              <option value="">— não informado —</option>
+              {Object.entries(SEGMENTOS).map(([k, label]) => <option key={k} value={k}>{label}</option>)}
+            </select>
+          </div>
+        )}
       </div>
       {erro && <p className="mt-2 text-xs text-rose-600">{erro}</p>}
       <div className="mt-3 flex gap-2">
@@ -1306,7 +1471,8 @@ function ImportarPlanilha({ gestores, calendarios, colaboradoresExistentes, onIm
         <div>
           <p className="mb-3 text-sm text-stone-500">
             Envie um .xlsx com uma linha por dia da semana, nas colunas: RE, Nome completo, Cargo, Gestor/Orientador,
-            <span className="font-medium text-stone-700"> Calendário vinculado</span> (escreva "Pedagógico" ou "Administrativo"), dia da semana,
+            <span className="font-medium text-stone-700"> Calendário vinculado</span> (escreva "Pedagógico" ou "Administrativo"),
+            <span className="font-medium text-stone-700"> Segmento</span> (só para pedagógico — Infantil, Fundamental 1, 2, 3 ou Médio), dia da semana,
             horário entrada, horário saída almoço, horário retorno almoço, horário saída.
           </p>
           <input
@@ -1338,6 +1504,7 @@ function ImportarPlanilha({ gestores, calendarios, colaboradoresExistentes, onIm
                   <th className="px-3 py-2 font-medium">Cargo</th>
                   <th className="px-3 py-2 font-medium">Dias lidos</th>
                   <th className="px-3 py-2 font-medium">Calendário (planilha)</th>
+                  <th className="px-3 py-2 font-medium">Segmento</th>
                   <th className="px-3 py-2 font-medium">Gestor(a) vinculado(a)</th>
                 </tr>
               </thead>
@@ -1365,6 +1532,11 @@ function ImportarPlanilha({ gestores, calendarios, colaboradoresExistentes, onIm
                             <FileWarning size={11} /> planilha diz {TIPOS_GESTOR[g.tipoPlanilha]?.label}, mas {gestorSelecionado?.nome} usa {TIPOS_GESTOR[calGestor.tipo]?.label}
                           </p>
                         )}
+                      </td>
+                      <td className="px-3 py-2 text-stone-500">
+                        {g.tipoPlanilha === "pedagogico" || (!g.tipoPlanilha && calGestor?.tipo === "pedagogico")
+                          ? (SEGMENTOS[g.segmento] || (g.segmentoTexto ? `não reconhecido ("${g.segmentoTexto}")` : "—"))
+                          : "—"}
                       </td>
                       <td className="px-3 py-2">
                         <select
@@ -1523,11 +1695,125 @@ function SaldoCell({ colaborador, ciclo }) {
 // ---------------------------------------------------------------------------
 // Tela: calendário do ciclo (RH)
 // ---------------------------------------------------------------------------
+function ImportarCalendarioPlanilha({ calendario, onImportar, onCancelar }) {
+  const [linhas, setLinhas] = useState(null);
+  const [erro, setErro] = useState("");
+  const [carregando, setCarregando] = useState(false);
+  const [resumo, setResumo] = useState(null);
+
+  const handleArquivo = async (file) => {
+    if (!file) return;
+    setCarregando(true);
+    setErro("");
+    setResumo(null);
+    try {
+      const { linhas: novas, erro: erroParse } = await parsePlanilhaCalendario(file);
+      if (erroParse) { setErro(erroParse); setLinhas(null); }
+      else setLinhas(novas);
+    } catch (e) {
+      setErro("Não consegui ler esse arquivo. Confirme que é um .xlsx válido.");
+      setLinhas(null);
+    } finally {
+      setCarregando(false);
+    }
+  };
+
+  const atualizarLista = (id, lista) => setLinhas(linhas.map((l) => (l.id === id ? { ...l, lista } : l)));
+
+  const confirmar = () => {
+    onImportar(linhas);
+    setResumo({ total: linhas.length });
+    setLinhas(null);
+  };
+
+  const LISTA_LABEL = { eventos: "Evento", pontes: "Ponte", recesso: "Recesso" };
+
+  return (
+    <SectionCard title={`Importar planilha para o calendário "${calendario.nome}"`} icon={Upload}>
+      {!linhas && !resumo && (
+        <div>
+          <p className="mb-3 text-sm text-stone-500">
+            Envie um .xlsx com as colunas: <span className="font-medium text-stone-700">Data</span> (dd/mm/aaaa),
+            <span className="font-medium text-stone-700"> Descrição</span>, <span className="font-medium text-stone-700">Tipo</span> (Evento,
+            Ponte ou Recesso){calendario.tipo === "pedagogico" && <> e, opcionalmente, <span className="font-medium text-stone-700">Segmento</span></>}.
+            As linhas entram na tabela certa automaticamente conforme o Tipo.
+          </p>
+          <input
+            type="file"
+            accept=".xlsx,.xls"
+            disabled={carregando}
+            onChange={(e) => handleArquivo(e.target.files?.[0])}
+            className="block w-full text-sm text-stone-600 file:mr-3 file:rounded-lg file:border-0 file:bg-blue-900 file:px-3.5 file:py-2 file:text-sm file:font-medium file:text-white hover:file:bg-blue-800"
+          />
+          {carregando && <p className="mt-2 flex items-center gap-1.5 text-sm text-stone-400"><Loader2 size={14} className="animate-spin" /> Lendo planilha…</p>}
+          {erro && <p className="mt-2 flex items-center gap-1.5 text-sm text-rose-600"><FileWarning size={14} /> {erro}</p>}
+        </div>
+      )}
+
+      {linhas && (
+        <div className="space-y-3">
+          <p className="text-sm text-stone-600">Encontrei <span className="font-semibold">{linhas.length}</span> linha(s). Confira o Tipo de cada uma antes de confirmar.</p>
+          <div className="overflow-hidden rounded-lg border border-stone-200">
+            <table className="w-full text-sm">
+              <thead className="bg-stone-50 text-left text-xs uppercase tracking-wide text-stone-400">
+                <tr>
+                  <th className="px-3 py-2 font-medium">Data</th>
+                  <th className="px-3 py-2 font-medium">Descrição</th>
+                  <th className="px-3 py-2 font-medium">Tipo</th>
+                  {calendario.tipo === "pedagogico" && <th className="px-3 py-2 font-medium">Segmento</th>}
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-stone-100">
+                {linhas.map((l) => (
+                  <tr key={l.id} className={!l.data ? "bg-rose-50" : ""}>
+                    <td className="px-3 py-2 font-mono text-stone-600">{l.data ? fmtDate(l.data) : "data inválida"}</td>
+                    <td className="px-3 py-2 text-stone-800">{l.label}</td>
+                    <td className="px-3 py-2">
+                      <select
+                        value={l.lista}
+                        onChange={(e) => atualizarLista(l.id, e.target.value)}
+                        className="rounded-md border border-stone-300 px-2 py-1 text-xs"
+                      >
+                        {Object.entries(LISTA_LABEL).map(([k, label]) => <option key={k} value={k}>{label}</option>)}
+                      </select>
+                    </td>
+                    {calendario.tipo === "pedagogico" && (
+                      <td className="px-3 py-2 text-stone-500">{SEGMENTOS[l.segmento] || (l.segmentoTexto ? `não reconhecido ("${l.segmentoTexto}")` : "—")}</td>
+                    )}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <div className="flex gap-2">
+            <button onClick={confirmar} className="flex items-center gap-1.5 rounded-lg bg-blue-900 px-3.5 py-2 text-sm font-medium text-white hover:bg-blue-800">
+              <CheckCircle2 size={15} /> Confirmar importação
+            </button>
+            <button onClick={() => { setLinhas(null); onCancelar(); }} className="rounded-lg border border-stone-300 px-3.5 py-2 text-sm text-stone-600 hover:bg-stone-50">
+              Cancelar
+            </button>
+          </div>
+        </div>
+      )}
+
+      {resumo && (
+        <div className="space-y-2">
+          <p className="flex items-center gap-1.5 text-sm text-emerald-700">
+            <CheckCircle2 size={15} /> {resumo.total} linha(s) adicionada(s) ao calendário "{calendario.nome}".
+          </p>
+          <button onClick={onCancelar} className="rounded-lg border border-stone-300 px-3.5 py-2 text-sm text-stone-600 hover:bg-stone-50">Fechar</button>
+        </div>
+      )}
+    </SectionCard>
+  );
+}
+
 function CalendariosPanel({ calendarios, cicloMeta, onUpdateCalendario, onNovoCalendario, onUpdateCicloMeta }) {
   const [selecionadoId, setSelecionadoId] = useState(calendarios[0]?.id);
   const [novoAberto, setNovoAberto] = useState(false);
   const [novoNome, setNovoNome] = useState("");
   const [novoTipo, setNovoTipo] = useState("pedagogico");
+  const [importarAberto, setImportarAberto] = useState(false);
 
   const calendario = calendarios.find((c) => c.id === selecionadoId) || calendarios[0];
   const encerrado = cicloMeta.statusCiclo === "encerrado";
@@ -1553,7 +1839,31 @@ function CalendariosPanel({ calendarios, cicloMeta, onUpdateCalendario, onNovoCa
     setNovoNome(""); setNovoAberto(false);
   };
 
-  const Tabela = ({ tipo, titulo, placeholder }) => (
+  const importarLinhasCalendario = (linhas) => {
+    const validas = linhas.filter((l) => l.data);
+    const patch = { eventos: [...calendario.eventos], pontes: [...calendario.pontes], recesso: [...calendario.recesso] };
+    validas.forEach((l) => {
+      const item = { id: l.id, data: l.data, label: l.label };
+      if (l.lista === "eventos" && calendario.tipo === "pedagogico" && l.segmento) item.segmentos = [l.segmento];
+      patch[l.lista].push(item);
+    });
+    update(patch);
+  };
+
+  const toggleSegmento = (id, seg) => {
+    update({
+      eventos: calendario.eventos.map((r) => {
+        if (r.id !== id) return r;
+        const atuais = r.segmentos || [];
+        const novos = atuais.includes(seg) ? atuais.filter((s) => s !== seg) : [...atuais, seg];
+        return { ...r, segmentos: novos };
+      }),
+    });
+  };
+
+  const Tabela = ({ tipo, titulo, placeholder }) => {
+    const mostrarSegmentos = tipo === "eventos" && calendario.tipo === "pedagogico";
+    return (
     <SectionCard
       title={titulo}
       icon={Calendar}
@@ -1565,11 +1875,15 @@ function CalendariosPanel({ calendarios, cicloMeta, onUpdateCalendario, onNovoCa
         )
       }
     >
+      {mostrarSegmentos && (
+        <p className="mb-2 text-xs text-stone-400">Marque os segmentos aos quais cada atividade se aplica. Sem marcar nenhum = vale para todos os segmentos.</p>
+      )}
       <table className="w-full text-sm">
         <thead>
           <tr className="text-left text-xs uppercase tracking-wide text-stone-400">
             <th className="pb-2 font-medium">Data</th>
             <th className="pb-2 font-medium">Descrição</th>
+            {mostrarSegmentos && <th className="pb-2 font-medium">Segmentos</th>}
             <th className="pb-2 w-8" />
           </tr>
         </thead>
@@ -1577,12 +1891,10 @@ function CalendariosPanel({ calendarios, cicloMeta, onUpdateCalendario, onNovoCa
           {calendario[tipo].map((r) => (
             <tr key={r.id}>
               <td className="py-1.5 pr-3">
-                <input
-                  type="date"
+                <DateTextInput
                   value={r.data || ""}
                   disabled={encerrado}
-                  onChange={(e) => updateRow(tipo, r.id, "data", e.target.value)}
-                  className="rounded-md border border-stone-300 px-2 py-1 text-xs disabled:bg-stone-50"
+                  onChange={(iso) => updateRow(tipo, r.id, "data", iso)}
                 />
               </td>
               <td className="py-1.5 pr-3">
@@ -1595,6 +1907,28 @@ function CalendariosPanel({ calendarios, cicloMeta, onUpdateCalendario, onNovoCa
                   className="w-full rounded-md border border-stone-300 px-2 py-1 text-sm disabled:bg-stone-50"
                 />
               </td>
+              {mostrarSegmentos && (
+                <td className="py-1.5 pr-3">
+                  <div className="flex flex-wrap gap-1">
+                    {Object.entries(SEGMENTOS).map(([k, label]) => {
+                      const ativo = (r.segmentos || []).includes(k);
+                      return (
+                        <button
+                          key={k}
+                          type="button"
+                          disabled={encerrado}
+                          onClick={() => toggleSegmento(r.id, k)}
+                          className={`rounded-full border px-2 py-0.5 text-[11px] font-medium ${
+                            ativo ? "border-violet-400 bg-violet-100 text-violet-700" : "border-stone-200 bg-white text-stone-400"
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </td>
+              )}
               <td className="py-1.5 text-right">
                 {!encerrado && (
                   <button onClick={() => removeRow(tipo, r.id)} className="text-stone-300 hover:text-rose-500">
@@ -1605,12 +1939,13 @@ function CalendariosPanel({ calendarios, cicloMeta, onUpdateCalendario, onNovoCa
             </tr>
           ))}
           {calendario[tipo].length === 0 && (
-            <tr><td colSpan={3} className="py-3 text-center text-stone-400">Nenhum item ainda.</td></tr>
+            <tr><td colSpan={mostrarSegmentos ? 4 : 3} className="py-3 text-center text-stone-400">Nenhum item ainda.</td></tr>
           )}
         </tbody>
       </table>
     </SectionCard>
-  );
+    );
+  };
 
   if (!calendario) return null;
 
@@ -1634,7 +1969,7 @@ function CalendariosPanel({ calendarios, cicloMeta, onUpdateCalendario, onNovoCa
       {encerrado && (
         <div className="flex items-center gap-2 rounded-xl border border-rose-200 bg-rose-50 p-3 text-sm text-rose-800">
           <Lock size={15} />
-          Este ciclo está encerrado — nenhum calendário ou colaborador pode ser editado até ser reaberto pelo RH.
+          Este ciclo está encerrado — nenhum calendário ou colaborador pode ser editado até ser reaberto pelo DP.
         </div>
       )}
 
@@ -1663,7 +1998,23 @@ function CalendariosPanel({ calendarios, cicloMeta, onUpdateCalendario, onNovoCa
             <Plus size={14} /> Novo calendário
           </button>
         )}
+        {!encerrado && (
+          <button
+            onClick={() => setImportarAberto(!importarAberto)}
+            className="ml-auto flex items-center gap-1.5 rounded-lg border border-stone-300 bg-white px-3 py-1.5 text-sm font-medium text-stone-700 hover:bg-stone-50"
+          >
+            <Upload size={14} /> Importar planilha
+          </button>
+        )}
       </div>
+
+      {importarAberto && (
+        <ImportarCalendarioPlanilha
+          calendario={calendario}
+          onImportar={importarLinhasCalendario}
+          onCancelar={() => setImportarAberto(false)}
+        />
+      )}
 
       {novoAberto && (
         <div className="flex flex-wrap items-end gap-3 rounded-xl border border-stone-200 bg-white p-4">
@@ -1773,7 +2124,7 @@ function LoginScreen({ gestores, diretores, onLogin }) {
 
   const tentar = () => {
     const l = login.trim().toLowerCase();
-    if (l === CONTA_RH.login && senha === CONTA_RH.senha) return onLogin({ tipo: "rh", nome: "RH" });
+    if (l === CONTA_RH.login && senha === CONTA_RH.senha) return onLogin({ tipo: "rh", nome: "DP" });
     const gestor = gestores.find((g) => g.login === l && g.senha === senha);
     if (gestor) return onLogin({ tipo: "gestor", id: gestor.id, nome: gestor.nome });
     const diretor = diretores.find((d) => d.login === l && d.senha === senha);
@@ -1788,14 +2139,14 @@ function LoginScreen({ gestores, diretores, onLogin }) {
           <Building2 size={19} />
         </div>
         <h1 className="text-center font-serif text-lg font-semibold text-stone-800">Acordo de Compensação de Horas</h1>
-        <p className="mb-5 text-center text-xs text-stone-400">Associação Colégio Espanhol de São Paulo</p>
+        <p className="mb-5 text-center text-xs text-stone-400">Associação Colégio Espanhol de São Paulo — protótipo</p>
 
         <label className="mb-1 block text-xs font-medium text-stone-500">Login</label>
         <input
           type="text"
           value={login}
           onChange={(e) => { setLogin(e.target.value); setErro(false); }}
-          placeholder="ex: daniela.galhera"
+          placeholder="nome.sobrenome"
           className={`mb-3 w-full rounded-lg border px-3 py-2 text-sm focus:outline-none ${erro ? "border-rose-400" : "border-stone-300 focus:border-blue-700"}`}
         />
         <label className="mb-1 block text-xs font-medium text-stone-500">Senha</label>
@@ -1820,9 +2171,9 @@ function LoginScreen({ gestores, diretores, onLogin }) {
 }
 
 // ---------------------------------------------------------------------------
-// Painel: cadastro de gestores (RH)
+// Painel: cadastro de gestores (DP)
 // ---------------------------------------------------------------------------
-function GestoresPanel({ gestores, calendarios, onAdd, onResetSenha, onUpdateVinculo }) {
+function GestoresPanel({ gestores, calendarios, onAdd, onResetSenha, onUpdateVinculo, onExcluir }) {
   const [nome, setNome] = useState("");
   const [login, setLoginVal] = useState("");
   const [senha, setSenhaVal] = useState("");
@@ -1944,6 +2295,16 @@ function GestoresPanel({ gestores, calendarios, onAdd, onResetSenha, onUpdateVin
                       className="text-xs font-medium text-blue-800 hover:underline"
                     >
                       Redefinir senha
+                    </button>
+                    <button
+                      onClick={() => {
+                        if (!window.confirm(`Excluir o(a) gestor(a) ${g.nome}?`)) return;
+                        const resultado = onExcluir(g.id);
+                        if (resultado && !resultado.ok) window.alert(resultado.motivo);
+                      }}
+                      className="ml-3 text-xs font-medium text-rose-600 hover:underline"
+                    >
+                      Excluir
                     </button>
                   </td>
                 </tr>
@@ -2177,7 +2538,7 @@ function PendenciasPanel({ colaboradores, cicloMeta, calendarios, gestores, hist
         )}
       </SectionCard>
 
-      <SectionCard title={`Em revisão pelo RH (${emRevisaoHaTempo.length})`} icon={Clock}>
+      <SectionCard title={`Em revisão pelo DP (${emRevisaoHaTempo.length})`} icon={Clock}>
         {emRevisaoHaTempo.length === 0 ? (
           <p className="text-sm text-stone-400">Nada aguardando revisão no momento.</p>
         ) : (
@@ -2302,10 +2663,10 @@ export default function App() {
     persistColaboradores([...colaboradores, novo]);
     setSelecionado(id);
   };
-  const novoColaboradorRH = ({ nome, re, cargo, gestorId, orientadora }) => {
+  const novoColaboradorRH = ({ nome, re, cargo, gestorId, orientadora, segmento }) => {
     const id = `c${Date.now()}`;
     const novo = {
-      id, gestorId, re, nome, cargo, orientadora,
+      id, gestorId, re, nome, cargo, orientadora, segmento: segmento || "",
       status: "rascunho", eventHours: {}, horarioAtual: emptySchedule(), horarioAnoAnterior: emptySchedule(),
     };
     persistColaboradores([...colaboradores, novo]);
@@ -2322,6 +2683,7 @@ export default function App() {
         nome: g.nome,
         cargo: g.cargo,
         orientadora: gestor?.nome || g.gestorTexto,
+        segmento: g.segmento || "",
         status: "rascunho",
         eventHours: {},
         horarioAtual: g.horarioAtual,
@@ -2333,6 +2695,22 @@ export default function App() {
   };
   const notificar = (colaboradorId, colaboradorNome) => {
     logAtual(colaboradorId, colaboradorNome, "Notificação", "—", "E-mail simulado enviado ao(à) gestor(a)");
+  };
+  const excluirColaborador = (id, nome) => {
+    persistColaboradores(colaboradores.filter((c) => c.id !== id));
+    logAtual(id, nome, "Colaborador(a) excluído(a)", nome, "—");
+    setSelecionado(null);
+  };
+  const excluirGestor = (id) => {
+    const gestor = gestores.find((g) => g.id === id);
+    if (!gestor) return { ok: false, motivo: "Gestor(a) não encontrado(a)." };
+    const vinculados = colaboradores.filter((c) => c.gestorId === id);
+    if (vinculados.length > 0) {
+      return { ok: false, motivo: `Este gestor(a) ainda tem ${vinculados.length} colaborador(es) vinculado(s). Exclua ou realoque esses colaboradores antes de remover o(a) gestor(a).` };
+    }
+    persistGestores(gestores.filter((g) => g.id !== id));
+    logAtual(null, `Gestor(a): ${gestor.nome}`, "Gestor(a) excluído(a)", gestor.nome, "—");
+    return { ok: true };
   };
   const addGestor = (g) => persistGestores([...gestores, g]);
   const resetSenhaGestor = (id, novaSenha) => persistGestores(gestores.map((g) => (g.id === id ? { ...g, senha: novaSenha } : g)));
@@ -2399,7 +2777,7 @@ export default function App() {
             </div>
             <div>
               <p className="font-serif text-[15px] font-semibold leading-tight text-stone-800">Acordo de Compensação de Horas</p>
-              <p className="text-xs text-stone-400">Associação Colégio Espanhol de São Paulo</p>
+              <p className="text-xs text-stone-400">Associação Colégio Espanhol de São Paulo — protótipo</p>
             </div>
           </div>
           <div className="flex items-center gap-3">
@@ -2410,7 +2788,7 @@ export default function App() {
             )}
             <span className="flex items-center gap-1.5 text-sm text-stone-600">
               <ShieldCheck size={15} className="text-emerald-600" />
-              {usuarioAtual} <span className="text-stone-400">· {tipo === "rh" ? "RH" : tipo === "diretoria" ? PAPEL_DIRETOR[session.papel] || "Diretoria" : (TIPOS_GESTOR[meuGestor?.tipo]?.label || "Gestor(a)")}</span>
+              {usuarioAtual} <span className="text-stone-400">· {tipo === "rh" ? "DP" : tipo === "diretoria" ? PAPEL_DIRETOR[session.papel] || "Diretoria" : (TIPOS_GESTOR[meuGestor?.tipo]?.label || "Gestor(a)")}</span>
             </span>
             <button
               onClick={() => { setSession(null); setSelecionado(null); }}
@@ -2435,6 +2813,7 @@ export default function App() {
             historico={historico}
             diretores={diretores}
             session={session}
+            onExcluir={excluirColaborador}
           />
         ) : tipo === "rh" ? (
           <div>
@@ -2464,7 +2843,7 @@ export default function App() {
             ) : tab === "pendencias" ? (
               <PendenciasPanel colaboradores={colaboradores} cicloMeta={cicloMeta} calendarios={calendarios} gestores={gestores} historico={historico} onNotificar={notificar} />
             ) : tab === "gestores" ? (
-              <GestoresPanel gestores={gestores} calendarios={calendarios} onAdd={addGestor} onResetSenha={resetSenhaGestor} onUpdateVinculo={atualizarVinculoGestor} />
+              <GestoresPanel gestores={gestores} calendarios={calendarios} onAdd={addGestor} onResetSenha={resetSenhaGestor} onUpdateVinculo={atualizarVinculoGestor} onExcluir={excluirGestor} />
             ) : tab === "diretores" ? (
               <DiretoresPanel diretores={diretores} onAdd={addDiretor} onResetSenha={resetSenhaDiretor} onUpdatePapel={atualizarPapelDiretor} />
             ) : tab === "historico" ? (
@@ -2500,7 +2879,7 @@ export default function App() {
                           <td className="px-5 py-3">
                             {aprovacao ? (
                               <span className="flex items-center gap-1 text-xs text-emerald-700">
-                                <ShieldCheck size={13} /> Aprovado pelo RH em {fmtDateTime(aprovacao.timestamp)}
+                                <ShieldCheck size={13} /> Aprovado pelo DP em {fmtDateTime(aprovacao.timestamp)}
                               </span>
                             ) : (
                               <span className="text-xs text-stone-400">—</span>
